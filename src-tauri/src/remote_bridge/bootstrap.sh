@@ -29,7 +29,8 @@ BUILD_ARGS=--release
 BUILD_DIR=release
 # Optional overrides for this machine, e.g. a proxy for cargo.
 [ -f "$ROOT/env" ] && . "$ROOT/env"
-PATH="$HOME/.cargo/bin:$PATH"
+# ldconfig lives in sbin, which commands run over SSH may not have.
+PATH="$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
 export PATH XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" CC_SWITCH_REMOTE_ROOT="$ROOT"
 JOB=$ROOT/job
 DAEMON=$ROOT/current/cc-switch-remote
@@ -135,7 +136,7 @@ follow() {
         now="step $(cat "$JOB/step" 2>/dev/null || echo Preparing)"
         count=$(tail -c 2000 "$JOB/log" | tr '\r' '\n' |
             sed -n 's/^ *Building \[[^]]*\] *\([0-9]*\/[0-9]*\).*/\1/p' | tail -n 1)
-        [ -n "$count" ] && now="$now|$count"
+        case $now in *Building*) [ -z "$count" ] || now="$now|$count" ;; esac
         [ "$now" = "$last" ] || say "$now"
         last=$now
         sleep 1
@@ -310,6 +311,24 @@ serve() {
         sleep 0.2
         waited=$((waited + 1))
     done
+    # On a server whose desktop is installed but not logged in, GTK waits 25 seconds for a desktop
+    # service. Give it a bus without services, so that it gets its answer at once.
+    if command -v dbus-daemon >/dev/null; then
+        cat >"$ROOT/bus.conf" <<CONF
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=$ROOT/bus.sock</listen>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+CONF
+        rm -f "${ROOT:?}/bus.sock"
+        CC_SWITCH_REMOTE_GTK_BUS=$(dbus-daemon --config-file="$ROOT/bus.conf" --fork --nopidfile \
+            --print-address) && export CC_SWITCH_REMOTE_GTK_BUS
+    fi
     unset WAYLAND_DISPLAY
     export DISPLAY=":$DISPLAY_NUMBER" GDK_BACKEND=x11 NO_AT_BRIDGE=1
     exec "$DAEMON" --remote-serve
@@ -325,7 +344,9 @@ uninstall() {
     for name in bin src src.new target incoming job shims transfers db-backup; do
         rm -rf "${ROOT:?}/${name:?}"
     done
-    rm -f "${ROOT:?}/current" "${ROOT:?}/daemon.sock" "${ROOT:?}/db-path" "${ROOT:?}/bootstrap.sh"
+    for name in current daemon.sock bus.sock bus.conf db-path bootstrap.sh; do
+        rm -f "${ROOT:?}/${name:?}"
+    done
     rmdir "$ROOT" 2>/dev/null || echo "Kept in $ROOT: $(ls "$ROOT" | tr '\n' ' ')"
     echo "Removed. Your cc-switch data in ~/.cc-switch is still there."
 }

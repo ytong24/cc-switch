@@ -51,7 +51,8 @@ function useRemoteStatus() {
     });
     void listening
       .then(() => invoke<RemoteStatus>("remote_bridge_status"))
-      .then((current) => active && setStatus(current))
+      // A change that arrived in the meantime is newer than this answer.
+      .then((current) => active && setStatus((known) => known ?? current))
       .catch((error) => console.error("remote_bridge_status", error));
     return () => {
       active = false;
@@ -169,7 +170,7 @@ function CornerButton({
       aria-label={label}
       title={label}
       className={cn(
-        "pointer-events-auto fixed bottom-0 left-0 z-[90] flex h-6 max-w-56 items-center gap-1.5 rounded-se-md px-2 text-xs transition-colors",
+        "pointer-events-auto fixed bottom-0 right-0 z-[90] flex h-6 max-w-56 items-center gap-1.5 rounded-ss-md px-2 text-xs transition-colors",
         phase === "local" && "text-fg-3 hover:bg-subtle hover:text-fg-1",
         phase === "reconnecting" && "animate-pulse bg-danger text-white",
         phase !== "local" &&

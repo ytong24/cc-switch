@@ -246,6 +246,12 @@ impl<R: Runtime> Client<R> {
 
     /// Change phase and clear what described the previous one.
     fn enter(&self, phase: Phase, message: Option<String>) {
+        if self.status.borrow().phase != phase {
+            log::info!(
+                "[RemoteBridge] {phase:?} {}",
+                message.as_deref().unwrap_or_default()
+            );
+        }
         self.update(|status| {
             let asking_for_folder = status.asking_for_folder.take();
             *status = Status {

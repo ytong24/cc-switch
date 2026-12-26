@@ -1,4 +1,5 @@
 mod client;
+mod daemon;
 mod guards;
 mod provision;
 mod server;

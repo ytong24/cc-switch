@@ -110,6 +110,20 @@ describe("RemoteBridge", () => {
     expect(reload).toHaveBeenCalledOnce();
   });
 
+  it("does not let a slow first answer hide a newer change", async () => {
+    let answer = (_: RemoteStatus) => {};
+    invoke.mockImplementation(
+      () => new Promise<RemoteStatus>((resolve) => (answer = resolve)),
+    );
+    render(<RemoteBridge reload={reload} />);
+    await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    await push({ phase: "connected", host: "home" });
+    await act(async () =>
+      answer(status({ phase: "connecting", host: "home" })),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("shows the command that needs a password and opens a terminal for it", async () => {
     await show({
       phase: "needsPackages",

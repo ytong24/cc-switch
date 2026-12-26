@@ -5,7 +5,7 @@
 use super::protocol::{Frame, FrameReader, Head};
 use super::server::{create_private_dir, Server};
 use crate::store::AppState;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -101,18 +101,32 @@ fn dial() -> UnixStream {
 
 /// Connects the app's SSH session to the running daemon.
 fn stdio() {
-    let mut down = dial();
-    let mut up = down
+    let down = dial();
+    let up = down
         .try_clone()
         .unwrap_or_else(|error| fail(&error.to_string()));
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut up);
+        relay(std::io::stdin().lock(), up);
         std::process::exit(0);
     });
     // Not `std::io::stdout()`: that holds data back until the next newline.
     let stdout = std::io::stdout().as_fd().try_clone_to_owned();
-    let mut stdout = std::fs::File::from(stdout.unwrap_or_else(|error| fail(&error.to_string())));
-    let _ = std::io::copy(&mut down, &mut stdout);
+    let stdout = std::fs::File::from(stdout.unwrap_or_else(|error| fail(&error.to_string())));
+    relay(down, stdout);
+}
+
+/// Pass data on as it comes, until either side is gone. Not `std::io::copy`: that splices, and the
+/// kernel keeps a pipe locked, unreadable, while a splice into it waits for the next data.
+pub(super) fn relay(mut from: impl Read, mut to: impl Write) {
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(read) if to.write_all(&buffer[..read]).is_ok() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return,
+        }
+    }
 }
 
 /// Prints the build of the daemon that is really answering.
@@ -171,6 +185,9 @@ fn prepare() -> std::io::Result<()> {
         std::env::join_paths(dirs).map_err(std::io::Error::other)?,
     );
 
+    #[cfg(target_os = "linux")]
+    use_separate_bus_for_gtk();
+
     let mut pipe = [0; 2];
     // SAFETY: `pipe` is a valid array of two descriptors, and the handler only calls `write`,
     // which is async-signal-safe.
@@ -185,6 +202,29 @@ fn prepare() -> std::io::Result<()> {
     }
     SIGNAL_READ.store(pipe[0], Ordering::Relaxed);
     Ok(())
+}
+
+/// GTK takes the process-wide GLib connection, so opening that one first decides which bus GTK
+/// gets (see `serve` in `bootstrap.sh`). Everything else, such as the single-instance lock and
+/// the keyring, still uses the real session bus.
+#[cfg(target_os = "linux")]
+fn use_separate_bus_for_gtk() {
+    use gtk::gio::{bus_get_sync, BusType, Cancellable};
+    const SESSION_BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
+    let Some(bus) = std::env::var_os("CC_SWITCH_REMOTE_GTK_BUS") else {
+        return;
+    };
+    let real = std::env::var_os(SESSION_BUS);
+    std::env::set_var(SESSION_BUS, bus);
+    match bus_get_sync(BusType::Session, Cancellable::NONE) {
+        // GLib shares the connection only while somebody holds it.
+        Ok(connection) => std::mem::forget(connection),
+        Err(error) => eprintln!("Could not open the separate bus for GTK: {error}"),
+    }
+    match real {
+        Some(real) => std::env::set_var(SESSION_BUS, real),
+        None => std::env::remove_var(SESSION_BUS),
+    }
 }
 
 static SIGNAL_READ: AtomicI32 = AtomicI32::new(-1);
