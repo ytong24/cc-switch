@@ -4,6 +4,7 @@ import App from "./App";
 import { DatabaseUpgrade } from "./components/DatabaseUpgrade";
 import { UpdateProvider } from "./contexts/UpdateContext";
 import "./index.css";
+import "./remote-bridge/mount";
 // 导入国际化配置
 import i18n, { i18nReady, syncLanguageFromSettings } from "./i18n";
 import { QueryClientProvider } from "@tanstack/react-query";

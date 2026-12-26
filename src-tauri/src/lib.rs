@@ -65,6 +65,7 @@ mod proxy;
 mod qoder_accounts;
 pub mod qoder_config;
 pub mod qoder_models;
+mod remote_bridge;
 mod services;
 mod session_manager;
 mod settings;
@@ -85,6 +86,7 @@ mod windows_launch_guard;
 mod workbuddy_config;
 mod zcode_config;
 
+use crate::remote_bridge::BuilderExt as _;
 use crate::sync_utils::MutexExt;
 pub use app_config::{AppType, InstalledSkill, McpApps, McpServer, MultiAppConfig, SkillApps};
 pub use codex_config::{
@@ -482,6 +484,9 @@ fn handle_second_instance(app: &tauri::AppHandle, args: Vec<String>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if remote_bridge::run_cli() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     windows_launch_guard::maybe_relaunch_without_redirection_guard();
 
@@ -1655,7 +1660,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .remote_bridge_handler(tauri::generate_handler![
             commands::get_providers,
             commands::get_unreadable_providers,
             commands::get_current_provider,
@@ -2088,7 +2093,7 @@ pub fn run() {
         ]);
 
     let app = builder
-        .build(tauri::generate_context!())
+        .build(remote_bridge::context(tauri::generate_context!()))
         .expect("error while running tauri application");
 
     app.run(|app_handle, event| {
