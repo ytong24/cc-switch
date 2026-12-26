@@ -4,7 +4,7 @@
 //! forward calls over SSH; the daemon on the server replays them through Tauri's own dispatcher.
 //! Upstream commands therefore need no changes. See `docs/remote-bridge.md`.
 //!
-//! Upstream files touch this module in four places in `lib.rs` and one in `src/main.tsx`.
+//! Upstream files touch this module in four lines of `lib.rs` and one of `src/main.tsx`.
 
 #![cfg_attr(not(unix), allow(dead_code))]
 
@@ -23,14 +23,6 @@ mod tests;
 
 use tauri::ipc::Invoke;
 use tauri::{Builder, Context, Wry};
-
-/// Handle command-line options of the server side. `true` means the program is done.
-pub fn run_cli() -> bool {
-    #[cfg(unix)]
-    return daemon::run_cli();
-    #[cfg(not(unix))]
-    false
-}
 
 /// The daemon has no main window: without it upstream's setup shows nothing and loads no page.
 pub fn context(mut context: Context<Wry>) -> Context<Wry> {
@@ -73,6 +65,11 @@ mod unix {
     where
         F: Fn(Invoke<Wry>) -> bool + Send + Sync + 'static,
     {
+        // Upstream has not started the window system yet, so this is early enough for our own
+        // command-line options, and `run()` needs no change of its own.
+        if daemon::run_cli() {
+            std::process::exit(0);
+        }
         if daemon::serving() {
             let slot = daemon::Slot::default();
             let server = slot.clone();

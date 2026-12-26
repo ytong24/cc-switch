@@ -107,7 +107,10 @@ start() {
     mkdir -p "$JOB"
     if job_active; then
         [ "$(cat "$JOB/id" 2>/dev/null)" = "$1" ] && { say ok; return; }
-        systemctl --user stop "$UNIT-install"
+        # Another version: its build can be cancelled, but switching over must finish, because it
+        # may still have to go back to the previous program and database.
+        while job_active && ! grep -q Building "$JOB/step" 2>/dev/null; do sleep 1; done
+        systemctl --user stop "$UNIT-install" 2>/dev/null
     fi
     systemctl --user reset-failed "$UNIT-install" 2>/dev/null
     rm -f "${JOB:?}/result" "${JOB:?}/step"

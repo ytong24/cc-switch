@@ -11,20 +11,22 @@ use tauri::webview::InvokeRequest;
 use tauri::{App, Emitter, Listener, Webview};
 use tokio::io::AsyncWriteExt;
 
-/// Same command names as on the server, so a test sees where a call really ran.
-mod here {
-    #[tauri::command]
-    pub fn add(a: i64, b: i64) -> String {
-        format!("ran on this machine: {a} {b}")
-    }
-    #[tauri::command]
-    pub fn open_external() -> &'static str {
-        "opened here"
-    }
-    #[tauri::command]
-    pub fn install_update_and_restart() -> &'static str {
-        "must never run"
-    }
+// Same command names as on the server, so a test sees where a call really ran. Private, because
+// Tauri would otherwise export a macro per name, next to those of the real commands.
+
+#[tauri::command]
+fn add(a: i64, b: i64) -> String {
+    format!("ran on this machine: {a} {b}")
+}
+
+#[tauri::command]
+fn open_external() -> &'static str {
+    "opened here"
+}
+
+#[tauri::command]
+fn install_update_and_restart() -> &'static str {
+    "must never run"
 }
 
 type LinkTask = tokio::task::JoinHandle<()>;
@@ -35,6 +37,7 @@ struct Wire {
     links: Mutex<Vec<LinkTask>>,
     expected: Option<String>,
     provisioned: AtomicU32,
+    opened: AtomicU32,
     /// What `provision` installs; `None` never finishes.
     upgrade: Mutex<Option<Arc<crate::remote_bridge::server::Server<MockRuntime>>>>,
     runtime: tokio::runtime::Handle,
@@ -46,6 +49,7 @@ impl Connector for Wire {
     }
 
     fn open(&self, _host: &str) -> BoxFuture<'static, Result<Stream, Failure>> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
         let Some(server) = self.server.lock().unwrap().clone() else {
             return async { Err(Failure::Unreachable("ssh: no route to host".into())) }.boxed();
         };
@@ -117,6 +121,7 @@ fn desk(server: Option<&Host>, expected: Option<&str>) -> Desk {
         links: Mutex::default(),
         expected: expected.map(str::to_string),
         provisioned: AtomicU32::new(0),
+        opened: AtomicU32::new(0),
         upgrade: Mutex::default(),
         runtime: tokio::runtime::Handle::current(),
     });
@@ -143,9 +148,9 @@ fn desk(server: Option<&Host>, expected: Option<&str>) -> Desk {
     let sink = streamed.clone();
     let handler: Box<dyn Fn(tauri::ipc::Invoke<MockRuntime>) -> bool + Send + Sync> =
         Box::new(tauri::generate_handler![
-            here::add,
-            here::open_external,
-            here::install_update_and_restart
+            add,
+            open_external,
+            install_update_and_restart
         ]);
     let app = mock_builder()
         .invoke_handler(move |invoke| intercept.intercept(invoke, &handler))
@@ -498,6 +503,21 @@ async fn sessions_and_provider_terminals_open_here_logged_in_to_the_server() {
     assert_eq!(sh(&format!("{ssh}{command}")), "'sh' '/tmp/a b.sh'");
 }
 
+#[tokio::test]
+async fn the_host_is_quoted_in_terminal_commands() {
+    let host = host("b1");
+    let desk = desk(Some(&host), Some("b1"));
+    // zsh, the default on macOS, treats unquoted brackets as a file pattern.
+    desk.call("remote_bridge_connect", json!({"host": "me@[::1]"}))
+        .await
+        .unwrap();
+    desk.call("launch_session_terminal", json!({"command": "claude"}))
+        .await
+        .unwrap();
+    let command = desk.terminals.lock().unwrap().remove(0).1;
+    assert!(command.starts_with("ssh -t 'me@[::1]' -- "), "{command}");
+}
+
 fn sh(script: &str) -> String {
     let output = std::process::Command::new("bash")
         .args(["-c", script])
@@ -553,5 +573,40 @@ async fn the_host_is_remembered_until_disconnected_and_cannot_be_an_ssh_option()
     assert_eq!(
         (reopened().phase, reopened().host.as_str()),
         (Phase::Local, "home")
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_keeps_hanging_up_is_not_hammered() {
+    let host = host("b1");
+    let desk = desk(Some(&host), Some("b1"));
+    desk.connect().await;
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        if desk.client.status().phase == Phase::Connected {
+            desk.wire.cut();
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Waits of 100, 200, 400 and 800 ms.
+    let opened = desk.wire.opened.load(Ordering::SeqCst);
+    assert!(
+        (2..=6).contains(&opened),
+        "{opened} connections in one second"
+    );
+}
+
+#[tokio::test]
+async fn restarting_explains_how_to_do_it_on_the_server() {
+    let host = host("b1");
+    let desk = desk(Some(&host), Some("b1"));
+    desk.connect().await;
+    let error = desk.call("restart_app", json!({})).await.unwrap_err();
+    assert!(
+        error
+            .as_str()
+            .unwrap()
+            .contains("systemctl --user restart cc-switch-remote"),
+        "{error}"
     );
 }

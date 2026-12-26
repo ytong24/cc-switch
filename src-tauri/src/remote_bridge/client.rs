@@ -25,6 +25,8 @@ use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 pub const STATUS_EVENT: &str = "remote-bridge-status";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
+/// A connection that ends sooner than this counts as a failed attempt.
+const STABLE: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 /// Streams can outlive the command that started them, and their end is not announced.
 const CHANNEL_LIFETIME: Duration = Duration::from_secs(600);
@@ -116,12 +118,15 @@ struct Saved {
     auto_connect: bool,
 }
 
+type OpenTerminal = dyn Fn(&str, &str) -> Result<(), String> + Send + Sync;
+type OnEvent<R> = dyn Fn(&AppHandle<R>, &str) + Send + Sync;
+
 /// What the client needs from the rest of the app.
 pub struct Hooks<R: Runtime> {
     /// Open a terminal on this machine: (terminal chosen in settings, command line).
-    pub open_terminal: Box<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
+    pub open_terminal: Box<OpenTerminal>,
     /// A backend event arrived from the server.
-    pub event: Box<dyn Fn(&AppHandle<R>, &str) + Send + Sync>,
+    pub event: Box<OnEvent<R>>,
     /// Navigation requested by this machine's tray.
     pub navigation: Box<dyn Fn() -> Option<Value> + Send + Sync>,
 }
@@ -263,10 +268,17 @@ impl<R: Runtime> Client<R> {
     }
 
     fn run_in_background(self: &Arc<Self>, host: String) {
-        let task = spawn(self.clone().run(host));
-        if let Some(previous) = self.runner.lock_recover().replace(task) {
-            previous.abort();
+        *self.runner.lock_recover() = Some(spawn(self.clone().run(host)));
+    }
+
+    /// Waits until it has really stopped: it might be about to report a new connection.
+    async fn stop(&self) {
+        let runner = self.runner.lock_recover().take();
+        if let Some(runner) = runner {
+            runner.abort();
+            let _ = runner.await;
         }
+        self.drop_link();
     }
 
     fn drop_link(&self) {
@@ -285,14 +297,19 @@ impl<R: Runtime> Client<R> {
             let wait = match self.connect(&host).await {
                 Ok((mut reader, link, stream_guard)) => {
                     was_connected = true;
-                    delay = self.first_retry;
+                    let since = Instant::now();
                     *self.link.lock_recover() = Some(link.clone());
                     self.enter(Phase::Connected, None);
                     self.receive(&mut reader, &link).await;
                     drop(stream_guard);
                     self.drop_link();
                     self.enter(Phase::Reconnecting, None);
-                    Some(Duration::ZERO)
+                    if since.elapsed() < STABLE {
+                        Some(delay)
+                    } else {
+                        delay = self.first_retry;
+                        Some(Duration::ZERO)
+                    }
                 }
                 Err(Failure::Unreachable(message)) => {
                     let phase = if was_connected {
@@ -344,6 +361,9 @@ impl<R: Runtime> Client<R> {
         Failure,
     > {
         let expected = self.connector.expected_build();
+        if expected.is_none() {
+            log::warn!("[RemoteBridge] built without server files: cannot update {host}");
+        }
         let mut provisioned = false;
         loop {
             let Stream {
@@ -549,6 +569,11 @@ impl<R: Runtime> Client<R> {
                 Some(navigation) => Ok(json_body(&navigation)),
                 None => self.call(cmd, args, None).await,
             },
+            Route::Unsupported if cmd == "restart_app" => Err(format!(
+                "To restart cc-switch on {}, run there: systemctl --user restart cc-switch-remote",
+                self.status().host
+            )
+            .into()),
             Route::Unsupported => Err(format!(
                 "This opens something on {}, so it is not available in remote mode.",
                 self.status().host
@@ -734,18 +759,15 @@ impl<R: Runtime> Client<R> {
                     .trim();
                 check_host(host)?;
                 self.save(host, true)?;
+                self.stop().await;
                 self.use_current.store(false, Ordering::Relaxed);
-                self.drop_link();
                 self.update(|status| *status = blank(Phase::Connecting, host.to_string()));
                 self.run_in_background(host.to_string());
             }
             "disconnect" => {
                 let host = self.status().host;
                 self.save(&host, false)?;
-                if let Some(runner) = self.runner.lock_recover().take() {
-                    runner.abort();
-                }
-                self.drop_link();
+                self.stop().await;
                 self.answer_folder(None);
                 self.update(|status| *status = blank(Phase::Local, host));
             }
@@ -829,7 +851,11 @@ impl<R: Runtime> Client<R> {
     }
 
     async fn open_terminal(self: &Arc<Self>, target: &str, command: &str) -> Result<(), String> {
-        let line = format!("ssh -t {} -- {}", self.status().host, quote(command));
+        let line = format!(
+            "ssh -t {} -- {}",
+            quote(&self.status().host),
+            quote(command)
+        );
         let (client, target) = (self.clone(), target.to_string());
         spawn_blocking(move || (client.hooks.open_terminal)(&target, &line))
             .await

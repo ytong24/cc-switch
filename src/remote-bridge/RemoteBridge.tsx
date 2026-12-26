@@ -412,15 +412,23 @@ function Panel({
   onClose: () => void;
   children: ReactNode;
 }) {
+  // On the document and before anything else: the focus may be outside the panel, and the page
+  // underneath has its own idea of what Escape does.
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopImmediatePropagation();
+      close.current();
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, []);
   return (
     <div
       className="pointer-events-auto fixed inset-0 z-[190] flex items-center justify-center bg-black/40 p-8"
       onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-      onKeyDown={(event) => {
-        // The page underneath has its own Escape handling.
-        event.stopPropagation();
-        if (event.key === "Escape") onClose();
-      }}
     >
       <div
         role="dialog"

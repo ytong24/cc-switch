@@ -65,7 +65,6 @@ mod proxy;
 mod qoder_accounts;
 pub mod qoder_config;
 pub mod qoder_models;
-mod remote_bridge;
 mod services;
 mod session_manager;
 mod settings;
@@ -86,7 +85,6 @@ mod windows_launch_guard;
 mod workbuddy_config;
 mod zcode_config;
 
-use crate::remote_bridge::BuilderExt as _;
 use crate::sync_utils::MutexExt;
 pub use app_config::{AppType, InstalledSkill, McpApps, McpServer, MultiAppConfig, SkillApps};
 pub use codex_config::{
@@ -482,11 +480,13 @@ fn handle_second_instance(app: &tauri::AppHandle, args: Vec<String>) {
     }
 }
 
+// Fork: remote mode, see docs/remote-bridge.md. Kept away from the lists above, which upstream
+// often changes.
+mod remote_bridge;
+use remote_bridge::BuilderExt as _;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if remote_bridge::run_cli() {
-        return;
-    }
     #[cfg(target_os = "windows")]
     windows_launch_guard::maybe_relaunch_without_redirection_guard();
 

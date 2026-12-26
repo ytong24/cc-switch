@@ -168,6 +168,20 @@ describe("RemoteBridge", () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
+  it("closes the panel with Escape wherever the focus is, without the page noticing", async () => {
+    const page = vi.fn();
+    window.addEventListener("keydown", page);
+    await show({ phase: "connected", host: "home" });
+    await press(/^home$/);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(page).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(page).toHaveBeenCalledOnce();
+    window.removeEventListener("keydown", page);
+  });
+
   it("asks for a folder on the server until it gets a valid one or is cancelled", async () => {
     await show({ phase: "connected", host: "home", askingForFolder: "/srv" });
     const input = await screen.findByLabelText(/folder on home/i);
