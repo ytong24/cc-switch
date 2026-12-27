@@ -2397,6 +2397,7 @@ fn is_chinese_locale() -> bool {
 /// 显示迁移错误对话框
 /// 返回 true 表示用户选择重试，false 表示用户选择退出
 fn show_migration_error_dialog(app: &tauri::AppHandle, error: &str) -> bool {
+    remote_bridge::exit_if_serving(error);
     let title = if is_chinese_locale() {
         "配置迁移失败"
     } else {
@@ -2452,6 +2453,7 @@ fn show_database_init_error_dialog(
     db_path: &std::path::Path,
     error: &str,
 ) -> bool {
+    remote_bridge::exit_if_serving(error);
     let title = if is_chinese_locale() {
         "数据库初始化失败"
     } else {

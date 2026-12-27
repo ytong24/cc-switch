@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod bootstrap;
 mod client;
 mod daemon;
 mod guards;

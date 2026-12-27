@@ -45,6 +45,9 @@ pub struct Stream {
 pub enum Failure {
     /// Likely to pass (network, sleeping server): keep trying.
     Unreachable(String),
+    /// Another app has put its version in the place of ours. If each app took it back unasked,
+    /// they would do so forever.
+    Replaced,
     /// Needs the user: trying again unasked would not help.
     Stopped {
         message: String,
@@ -70,10 +73,11 @@ pub trait Connector: Send + Sync + 'static {
     /// The server build that belongs to this app, or `None` to accept any.
     fn expected_build(&self) -> Option<String>;
     fn open(&self, host: &str) -> BoxFuture<'static, Result<Stream, Failure>>;
-    /// Install, update or start the server.
+    /// Install, update or start the server. `replace`: even if another app has replaced our version.
     fn provision(
         &self,
         host: &str,
+        replace: bool,
         report: Arc<dyn Fn(Progress) + Send + Sync>,
     ) -> BoxFuture<'static, Result<(), Failure>>;
 }
@@ -91,6 +95,8 @@ pub enum Phase {
     Connecting,
     Installing,
     NeedsPackages,
+    /// The server has another app's version, and the user decides which one to use.
+    Replaced,
     Connected,
     /// Was connected and will be again; the page stays usable.
     Reconnecting,
@@ -192,6 +198,7 @@ pub struct Client<R: Runtime> {
     retry: Notify,
     use_current: AtomicBool,
     use_current_chosen: Notify,
+    replace: AtomicBool,
     folder: Mutex<Option<oneshot::Sender<Option<String>>>>,
     /// How long commands wait for a dropped connection to come back.
     pub reconnect_wait: Duration,
@@ -224,6 +231,7 @@ impl<R: Runtime> Client<R> {
             retry: Notify::new(),
             use_current: AtomicBool::new(false),
             use_current_chosen: Notify::new(),
+            replace: AtomicBool::new(false),
             folder: Mutex::default(),
             reconnect_wait: Duration::from_secs(10),
             first_retry: Duration::from_secs(1),
@@ -319,6 +327,10 @@ impl<R: Runtime> Client<R> {
                     };
                     self.enter(phase, Some(message));
                     Some(delay)
+                }
+                Err(Failure::Replaced) => {
+                    self.enter(Phase::Replaced, None);
+                    None
                 }
                 Err(Failure::Stopped {
                     message,
@@ -441,10 +453,20 @@ impl<R: Runtime> Client<R> {
                     client.enter(Phase::NeedsPackages, Some(command));
                 }
             });
+            let replace = self.replace.load(Ordering::Relaxed);
             tokio::select! {
-                result = self.connector.provision(host, report) => {
-                    result?;
+                result = self.connector.provision(host, replace, report) => {
+                    match result {
+                        // Already decided: their version is only restarting.
+                        Err(Failure::Replaced) if self.use_current.load(Ordering::Relaxed) => {
+                            return Err(Failure::Unreachable(format!(
+                                "cc-switch on {host} is not running at the moment"
+                            )));
+                        }
+                        result => result?,
+                    }
                     provisioned = true;
+                    self.replace.store(false, Ordering::Relaxed);
                 }
                 // Installing continues on the server; its restart will reconnect us.
                 () = self.use_current_chosen.notified() => {}
@@ -761,6 +783,7 @@ impl<R: Runtime> Client<R> {
                 self.save(host, true)?;
                 self.stop().await;
                 self.use_current.store(false, Ordering::Relaxed);
+                self.replace.store(false, Ordering::Relaxed);
                 self.update(|status| *status = blank(Phase::Connecting, host.to_string()));
                 self.run_in_background(host.to_string());
             }
@@ -774,9 +797,17 @@ impl<R: Runtime> Client<R> {
             "retry" => self.retry.notify_one(),
             "use_current" => {
                 self.use_current.store(true, Ordering::Relaxed);
+                self.replace.store(false, Ordering::Relaxed);
                 match self.status().phase {
-                    Phase::Failed => self.retry.notify_one(),
+                    Phase::Failed | Phase::Replaced => self.retry.notify_one(),
                     _ => self.use_current_chosen.notify_one(),
+                }
+            }
+            "replace" => {
+                if self.status().phase == Phase::Replaced {
+                    self.use_current.store(false, Ordering::Relaxed);
+                    self.replace.store(true, Ordering::Relaxed);
+                    self.retry.notify_one();
                 }
             }
             "install_packages" => {

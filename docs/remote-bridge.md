@@ -20,8 +20,11 @@ on it reconnects whenever it is opened.
 
 The first time:
 
-- The server may need a few system packages. The app shows the command and opens a terminal for it,
-  because `sudo` needs your password.
+- If cc-switch is open on the server's own desktop, quit it there first. Only one can run, and the
+  app will not touch the database while something else is using it.
+- The server may need a few system packages, or permission to keep your services running after you
+  log out (`loginctl enable-linger`). The app shows the command and opens a terminal for it, because
+  `sudo` needs your password.
 - cc-switch is compiled on the server. This continues if you close the app.
 - cc-switch imports the existing settings of Claude Code, Codex and Gemini. Copies of the originals
   are in `~/.cc-switch-server/first-install-backup`.
@@ -31,6 +34,9 @@ The first time:
 Build the app again and open it. If the Rust code changed, the server updates itself; until that is
 done the old version keeps running. If the new version does not start, the server goes back to the
 previous version and its database.
+
+If two apps with different builds use the same server, each installs its version once. After that,
+an app whose version was replaced asks whether to use the one on the server or to replace it.
 
 To take over changes from upstream:
 

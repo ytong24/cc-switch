@@ -5,6 +5,7 @@
 use super::protocol::{Frame, FrameReader, Head};
 use super::server::{create_private_dir, Server};
 use crate::store::AppState;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
@@ -89,7 +90,7 @@ pub fn run_cli() -> bool {
     true
 }
 
-fn fail(message: &str) -> ! {
+pub fn fail(message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(3)
 }
@@ -286,9 +287,6 @@ fn start(app: &AppHandle, slot: &Slot) {
         }
     });
 
-    // For the installer, which backs the database up before replacing this program.
-    let database = crate::config::get_app_config_dir().join("cc-switch.db");
-    let _ = std::fs::write(root().join("db-path"), database.display().to_string());
     exit_on_signal(app.clone());
 }
 
@@ -301,8 +299,25 @@ async fn listen(server: Arc<Server<Wry>>, path: &Path) -> std::io::Result<()> {
         path.display()
     );
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = next_connection(|| listener.accept()).await;
         tauri::async_runtime::spawn(server.clone().connection(stream));
+    }
+}
+
+/// Like the proxy's own loop, survive a failed `accept`: running out of file descriptors passes,
+/// and giving up would cut off every request in the proxy.
+pub(super) async fn next_connection<T, F>(mut accept: impl FnMut() -> F) -> T
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                log::error!("[RemoteBridge] could not accept a connection: {error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 }
 

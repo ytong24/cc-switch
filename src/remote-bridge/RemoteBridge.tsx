@@ -23,6 +23,7 @@ export interface RemoteStatus {
     | "connecting"
     | "installing"
     | "needsPackages"
+    | "replaced"
     | "connected"
     | "reconnecting"
     | "failed";
@@ -108,6 +109,7 @@ export function RemoteBridge({
     "connecting",
     "installing",
     "needsPackages",
+    "replaced",
     "failed",
   ].includes(status.phase);
 
@@ -193,7 +195,8 @@ function Waiting({
 }) {
   const { phase, host, message, log, progress, canUseCurrent } = status;
   const title = {
-    needsPackages: `${host} needs a few system packages`,
+    needsPackages: `${host} needs some preparation`,
+    replaced: `A different version of cc-switch is on ${host}`,
     installing: `Setting up cc-switch on ${host}`,
     failed: `Could not connect to ${host}`,
   }[phase as string];
@@ -215,8 +218,8 @@ function Waiting({
         {phase === "needsPackages" ? (
           <>
             <p className="text-body text-fg-2">
-              Installing them needs your password on {host}. This is only
-              necessary once, and setup continues by itself afterwards.
+              This needs your password on {host}. It is only necessary once, and
+              setup continues by itself afterwards.
             </p>
             <Code>{message}</Code>
           </>
@@ -226,6 +229,13 @@ function Waiting({
               {message}
             </p>
           )
+        )}
+        {phase === "replaced" && (
+          <p className="text-body text-fg-2">
+            Another app has installed its version there in place of this
+            app&apos;s. You can use that one, or replace it. If you replace it,
+            the other app will ask the same question.
+          </p>
         )}
         {phase === "installing" && (
           <>
@@ -269,8 +279,21 @@ function Waiting({
           )}
           {phase === "needsPackages" && (
             <Button onClick={() => run("remote_bridge_install_packages")}>
-              Open terminal to install
+              Open terminal
             </Button>
+          )}
+          {phase === "replaced" && (
+            <>
+              <Button
+                variant="neutral"
+                onClick={() => run("remote_bridge_replace")}
+              >
+                Replace it
+              </Button>
+              <Button onClick={() => run("remote_bridge_use_current")}>
+                Use the server&apos;s version
+              </Button>
+            </>
           )}
           {phase === "failed" && (
             <Button onClick={() => run("remote_bridge_retry")}>

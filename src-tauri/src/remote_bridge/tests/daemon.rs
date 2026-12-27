@@ -1,4 +1,4 @@
-use crate::remote_bridge::daemon::relay;
+use crate::remote_bridge::daemon::{next_connection, relay};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -34,4 +34,15 @@ fn relayed_data_can_be_read_while_the_connection_stays_open_and_idle() {
         .expect("the reader is blocked");
     assert_eq!(&heard, b"hello");
     drop(source);
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_out_of_file_descriptors_does_not_end_the_server() {
+    let mut answers = vec![
+        Ok("a connection"),
+        Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+        Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+    ];
+    let connection = next_connection(|| std::future::ready(answers.pop().unwrap())).await;
+    assert_eq!(connection, "a connection");
 }

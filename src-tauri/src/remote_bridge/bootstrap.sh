@@ -4,7 +4,9 @@
 # The app copies this file to ~/.cc-switch-server/bootstrap.sh and calls it over SSH. It reports
 # in lines starting with "CCS "; everything else is ignored.
 #
-#   probe <build> <schema>   what is missing, installed or running
+#   probe <build> <schema> [replace]
+#                            what is missing, installed or running; with "replace", also go on
+#                            if another app has replaced this build
 #   receive <build> <sha>    store the source bundle from standard input
 #   start <build>            build and install in the background (survives a lost connection)
 #   follow <build>           report progress until that is done
@@ -23,7 +25,9 @@ case $ROOT in
 esac
 UNIT=cc-switch-remote
 UNITS=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+# The first display number to try.
 DISPLAY_NUMBER=97
+DISPLAY_WAIT=10
 KEEP_WAITING=60
 BUILD_ARGS=--release
 BUILD_DIR=release
@@ -55,8 +59,15 @@ missing_packages() {
     fi
 }
 
+# Where the next start will look, see `app_store.rs`: the folder chosen in the settings, if any.
 database() {
-    if [ -s "$ROOT/db-path" ]; then cat "$ROOT/db-path"; else printf '%s' "$HOME/.cc-switch/cc-switch.db"; fi
+    folder=$(sed -nE 's/.*"app_config_dir_override": *"(([^"\\]|\\.)*)".*/\1/p' \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/com.ccswitch.desktop/app_paths.json" 2>/dev/null |
+        sed 's/\\\(.\)/\1/g')
+    # shellcheck disable=SC2088
+    case $folder in "~") folder=$HOME ;; "~/"*) folder=$HOME/${folder#??} ;; esac
+    [ -n "$folder" ] && [ -e "$folder" ] || folder=$HOME/.cc-switch
+    printf '%s' "$folder/cc-switch.db"
 }
 
 # SQLite keeps `user_version` in bytes 60-63 of the file.
@@ -68,10 +79,58 @@ database_version() {
     echo $(($1 * 16777216 + $2 * 65536 + $3 * 256 + $4))
 }
 
+# Whether a process belongs to our services. One that has just ended is in nobody's way either.
+ours() { [ ! -e "/proc/$1/cgroup" ] || grep -q "/$UNIT" "/proc/$1/cgroup" 2>/dev/null; }
+
+# Another program that uses cc-switch's data, usually cc-switch itself on this machine's desktop.
+# Only one can run, and replacing the database under it would destroy what it has saved. Prints
+# what the user has to do.
+in_the_way() {
+    pid=$(busctl --user --timeout=5 call org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus GetConnectionUnixProcessID s com.ccswitch.desktop.SingleInstance \
+        2>/dev/null | tr -dc 0-9)
+    if [ -n "$pid" ] && ! ours "$pid"; then
+        echo "cc-switch is open on the server's desktop. Quit it there, also from its tray icon, and try again."
+        return
+    fi
+    file=$(database)
+    [ -f "$file" ] || return
+    for open in $(find -L /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -samefile "$file" 2>/dev/null); do
+        pid=${open#/proc/}
+        pid=${pid%%/*}
+        ours "$pid" && continue
+        echo "$(cat "/proc/$pid/comm") (process $pid) is using cc-switch's data on the server. Close it and try again."
+        return
+    done
+}
+
+# Whether this version has run here and another app has put its own in its place, or is about to.
+# Replacing that unasked would make two apps undo each other's work forever.
+was_replaced() {
+    grep -qx "$1" "$ROOT/installed" 2>/dev/null || return 1
+    if job_active; then
+        [ "$(cat "$JOB/id" 2>/dev/null)" != "$1" ]
+    else
+        now=$(readlink "$ROOT/current") && [ "$now" != "bin/$1" ]
+    fi
+}
+
+# Without lingering, systemd ends the build and the service when the user logs out.
+stays_after_logout() {
+    [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] ||
+        loginctl --no-ask-password enable-linger 2>/dev/null
+}
+
 probe() {
     [ "$(uname -s)" = Linux ] || die "Remote mode needs a Linux server, but this is $(uname -s)."
     systemctl --user show-environment >/dev/null 2>&1 ||
         die "This server has no systemd user session, which the background service needs."
+    if [ "${3:-}" != replace ] && was_replaced "$1"; then
+        say replaced
+        return
+    fi
+    problem=$(in_the_way)
+    [ -z "$problem" ] || die "$problem"
     data=$(database_version)
     [ "$data" -le "$2" ] ||
         die "The cc-switch data on this server is from a newer version ($data, this app knows $2). Update this app."
@@ -82,8 +141,10 @@ probe() {
     if [ -n "$packages" ]; then
         command -v apt-get >/dev/null ||
             die "Install these packages (Debian names) on the server and try again:$packages"
-        say "packages sudo apt-get install --no-install-recommends$packages"
+        packages="sudo apt-get install --no-install-recommends$packages"
     fi
+    stays_after_logout || packages="${packages:+$packages && }sudo loginctl enable-linger $(id -un)"
+    [ -z "$packages" ] || say "packages $packages"
     running=$("$DAEMON" --remote-ping 2>/dev/null) && say "running $running"
     if [ -x "$ROOT/bin/$1/cc-switch-remote" ] || [ -f "$ROOT/incoming/$1.tar.gz" ]; then
         say source
@@ -116,8 +177,15 @@ start() {
     rm -f "${JOB:?}/result" "${JOB:?}/step"
     : >"$JOB/log"
     echo "$1" >"$JOB/id"
-    systemd-run --user --quiet --collect --unit="$UNIT-install" \
-        /bin/sh "$ROOT/bootstrap.sh" install "$1" 2>"$JOB/log" ||
+    build=$1
+    set --
+    # systemd would run it with its own environment, but `probe` found the tools with this one.
+    for name in PATH CARGO_HOME RUSTUP_HOME PKG_CONFIG_PATH; do
+        eval "value=\${$name-}"
+        [ -z "$value" ] || set -- "$@" "--setenv=$name=$value"
+    done
+    systemd-run --user --quiet --collect --unit="$UNIT-install" "$@" \
+        /bin/sh "$ROOT/bootstrap.sh" install "$build" 2>"$JOB/log" ||
         die "Could not start the installation: $(cat "$JOB/log")"
     say ok
 }
@@ -190,26 +258,35 @@ answers() {
     return 1
 }
 
+# Both, so that the display always comes from the same version of this file as the service.
+restart_units() { systemctl --user restart "$UNIT-display" "$UNIT"; }
+
 run_current() {
     write_units && systemctl --user daemon-reload &&
-        systemctl --user enable --quiet "$UNIT" && systemctl --user restart "$UNIT"
+        systemctl --user enable --quiet "$UNIT" && restart_units
 }
 
 switch_to() {
     step "Starting cc-switch on the server"
+    # `probe` has looked already, but the build took a while.
+    problem=$(in_the_way)
+    [ -z "$problem" ] || give_up "$problem"
     previous=$(readlink current 2>/dev/null)
     if [ "$previous" = "bin/$1" ]; then
-        [ "$("$DAEMON" --remote-ping 2>/dev/null)" = "$1" ] && return
-        run_current && answers "$1" && return
+        if [ "$("$DAEMON" --remote-ping 2>/dev/null)" = "$1" ] || { run_current && answers "$1"; }; then
+            remember "$1"
+            return
+        fi
         journalctl --user -u "$UNIT" -n 30 --no-pager -o cat
         give_up "cc-switch does not start on the server."
     fi
     [ -n "$previous" ] || save_cli_settings
     systemctl --user stop "$UNIT" 2>/dev/null
-    save_database "$1"
+    save_database "$1" || go_on_with_previous "Could not back up the database."
     ln -sfn "bin/$1" current.new && mv -Tf current.new current ||
-        give_up "Could not switch to the new version."
+        go_on_with_previous "Could not switch to the new version."
     if run_current && answers "$1"; then
+        remember "$1"
         clean_up "$1" "${previous#bin/}"
         return
     fi
@@ -217,19 +294,39 @@ switch_to() {
     step "Going back to the previous version"
     journalctl --user -u "$UNIT" -n 30 --no-pager -o cat
     systemctl --user stop "$UNIT"
-    restore_database "$1"
-    # Do not keep a version that does not start: the next attempt builds it again.
-    rm -rf "${ROOT:?}/bin/${1:?}"
+    # If another program got in between, that is why the new version did not start. The database
+    # is in use then, and there is nothing to undo.
+    problem=$(in_the_way)
+    if [ -z "$problem" ]; then
+        restore_database "$1"
+        # Do not keep a version that does not start: the next attempt builds it again.
+        rm -rf "${ROOT:?}/bin/${1:?}"
+    fi
     if [ -n "$previous" ]; then
         ln -sfn "$previous" current.new && mv -Tf current.new current
-        run_current && answers "${previous#bin/}" ||
+        run_current
+        [ -z "$problem" ] || give_up "$problem"
+        answers "${previous#bin/}" ||
             give_up "The new version does not start, and neither does the previous one."
         give_up "The new version does not start. The previous one is running again."
     fi
     rm -f "${ROOT:?}/current"
     systemctl --user disable --quiet "$UNIT"
-    give_up "cc-switch does not start on the server."
+    give_up "${problem:-cc-switch does not start on the server.}"
 }
+
+# Nothing has changed yet except that the previous version was stopped. Its units are not written
+# again: on a full disk that would leave them empty.
+go_on_with_previous() {
+    if [ -n "$previous" ]; then
+        restart_units && answers "${previous#bin/}" ||
+            give_up "$1 The previous version does not start again either."
+    fi
+    give_up "$1"
+}
+
+# For `was_replaced`.
+remember() { grep -qx "$1" installed 2>/dev/null || echo "$1" >>installed; }
 
 # The first run imports, and may rewrite, the settings of the command-line tools.
 save_cli_settings() {
@@ -245,16 +342,20 @@ save_cli_settings() {
 }
 
 # A new version may convert the database, and the old one cannot read the result.
+# The earlier copies stay until the new one is complete.
 save_database() {
     file=$(database)
+    rm -rf "${ROOT:?}/db-backup/new"
+    if [ -f "$file" ]; then
+        (umask 077; mkdir -p db-backup/new) && echo "$1" >db-backup/new/before || return 1
+        for part in "" -wal -shm; do
+            [ ! -f "$file$part" ] || cp -p "$file$part" "db-backup/new/db$part" ||
+                { rm -rf "${ROOT:?}/db-backup/new"; return 1; }
+        done
+    fi
     rm -rf "${ROOT:?}/db-backup/previous"
-    [ -d db-backup/latest ] && mv db-backup/latest db-backup/previous
-    [ -f "$file" ] || return 0
-    (umask 077; mkdir -p db-backup/latest) && echo "$1" >db-backup/latest/before
-    for part in "" -wal -shm; do
-        [ ! -f "$file$part" ] || cp -p "$file$part" "db-backup/latest/db$part" ||
-            give_up "Could not back up the database."
-    done
+    [ ! -d db-backup/latest ] || mv db-backup/latest db-backup/previous || return 1
+    [ ! -d db-backup/new ] || mv db-backup/new db-backup/latest
 }
 
 restore_database() {
@@ -284,6 +385,7 @@ write_units() {
 Description=Virtual display for the cc-switch remote service
 
 [Service]
+ExecStartPre=/bin/rm -f "$ROOT/display"
 ExecStart=/bin/sh "$ROOT/bootstrap.sh" display
 Restart=on-failure
 UNITFILE
@@ -303,14 +405,28 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 UNITFILE
-    # Without lingering the service would stop at logout.
-    [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] ||
-        loginctl enable-linger 2>/dev/null || true
+}
+
+# Every user of the server has a display of their own, and the number is only written down once
+# this one is ready. The X server lets all local users in unless it has a file with a password: one
+# entry for any address (65535), with the protocol's name and 16 random bytes.
+display() {
+    umask 077
+    {
+        printf '\377\377\0\0\0\0\0\022MIT-MAGIC-COOKIE-1\0\020'
+        head -c 16 /dev/urandom
+    } >"$ROOT/xauth" || exit 1
+    while [ -e "/tmp/.X11-unix/X$DISPLAY_NUMBER" ] || [ -e "/tmp/.X$DISPLAY_NUMBER-lock" ]; do
+        DISPLAY_NUMBER=$((DISPLAY_NUMBER + 1))
+    done
+    exec Xvfb ":$DISPLAY_NUMBER" -screen 0 800x600x24 -nolisten tcp -auth "$ROOT/xauth" \
+        -displayfd 3 3>"$ROOT/display"
 }
 
 serve() {
     waited=0
-    while [ ! -S "/tmp/.X11-unix/X$DISPLAY_NUMBER" ] && [ $waited -lt 50 ]; do
+    while [ ! -s "$ROOT/display" ]; do
+        [ $waited -lt $((DISPLAY_WAIT * 5)) ] || { echo "The virtual display did not start." >&2; exit 1; }
         sleep 0.2
         waited=$((waited + 1))
     done
@@ -333,7 +449,8 @@ CONF
             --print-address) && export CC_SWITCH_REMOTE_GTK_BUS
     fi
     unset WAYLAND_DISPLAY
-    export DISPLAY=":$DISPLAY_NUMBER" GDK_BACKEND=x11 NO_AT_BRIDGE=1
+    DISPLAY=:$(cat "$ROOT/display")
+    export DISPLAY XAUTHORITY="$ROOT/xauth" GDK_BACKEND=x11 NO_AT_BRIDGE=1
     exec "$DAEMON" --remote-serve
 }
 
@@ -347,21 +464,23 @@ uninstall() {
     for name in bin src src.new target incoming job shims transfers db-backup; do
         rm -rf "${ROOT:?}/${name:?}"
     done
-    for name in current daemon.sock bus.sock bus.conf db-path bootstrap.sh; do
+    for name in current installed display xauth daemon.sock bus.sock bus.conf db-path bootstrap.sh; do
         rm -f "${ROOT:?}/${name:?}"
     done
     rmdir "$ROOT" 2>/dev/null || echo "Kept in $ROOT: $(ls "$ROOT" | tr '\n' ' ')"
     echo "Removed. Your cc-switch data in ~/.cc-switch is still there."
 }
 
+# What the login shell has printed before may not end with a newline.
+case ${1:-} in probe | receive | start | follow) echo ;; esac
 case ${1:-} in
-probe) probe "$2" "$3" ;;
+probe) probe "$2" "$3" "${4:-}" ;;
 receive) receive "$2" "$3" ;;
 start) start "$2" ;;
 follow) follow "$2" ;;
 install) install "$2" ;;
 serve) serve ;;
-display) exec Xvfb ":$DISPLAY_NUMBER" -screen 0 800x600x24 -nolisten tcp ;;
+display) display ;;
 uninstall) uninstall ;;
 *) sed -n '2,/^set -u/s/^# \{0,1\}//p' "$0" ;;
 esac

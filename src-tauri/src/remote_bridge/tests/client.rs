@@ -2,7 +2,7 @@ use super::server::{host, Host};
 use crate::remote_bridge::client::{Client, Connector, Failure, Hooks, Phase, Progress, Stream};
 use futures::future::{BoxFuture, FutureExt};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
@@ -38,6 +38,10 @@ struct Wire {
     expected: Option<String>,
     provisioned: AtomicU32,
     opened: AtomicU32,
+    /// SSH works, but nothing is listening on the server.
+    hangs_up: Mutex<bool>,
+    /// Another app has installed its version: `provision` refuses unless told to replace it.
+    replaced: AtomicBool,
     /// What `provision` installs; `None` never finishes.
     upgrade: Mutex<Option<Arc<crate::remote_bridge::server::Server<MockRuntime>>>>,
     runtime: tokio::runtime::Handle,
@@ -50,6 +54,16 @@ impl Connector for Wire {
 
     fn open(&self, _host: &str) -> BoxFuture<'static, Result<Stream, Failure>> {
         self.opened.fetch_add(1, Ordering::SeqCst);
+        if *self.hangs_up.lock().unwrap() {
+            return async {
+                Ok(Stream {
+                    reader: Box::new(tokio::io::empty()),
+                    writer: Box::new(tokio::io::sink()),
+                    ended: async { (Some(3), "cc-switch is not running here".into()) }.boxed(),
+                })
+            }
+            .boxed();
+        }
         let Some(server) = self.server.lock().unwrap().clone() else {
             return async { Err(Failure::Unreachable("ssh: no route to host".into())) }.boxed();
         };
@@ -77,9 +91,13 @@ impl Connector for Wire {
     fn provision(
         &self,
         _host: &str,
+        replace: bool,
         report: Arc<dyn Fn(Progress) + Send + Sync>,
     ) -> BoxFuture<'static, Result<(), Failure>> {
         self.provisioned.fetch_add(1, Ordering::SeqCst);
+        if self.replaced.load(Ordering::SeqCst) && !replace {
+            return async { Err(Failure::Replaced) }.boxed();
+        }
         report(Progress::Step {
             text: "Building".into(),
             fraction: Some(0.5),
@@ -122,6 +140,8 @@ fn desk(server: Option<&Host>, expected: Option<&str>) -> Desk {
         expected: expected.map(str::to_string),
         provisioned: AtomicU32::new(0),
         opened: AtomicU32::new(0),
+        hangs_up: Mutex::default(),
+        replaced: AtomicBool::new(false),
         upgrade: Mutex::default(),
         runtime: tokio::runtime::Handle::current(),
     });
@@ -433,6 +453,55 @@ async fn the_current_server_can_be_used_while_the_new_one_builds() {
         desk.call("add", json!({"a": 1, "b": 1})).await,
         Ok(json!(2))
     );
+}
+
+#[tokio::test]
+async fn a_version_from_another_app_can_be_used_as_it_is() {
+    let other = host("b2");
+    let desk = desk(Some(&other), Some("b1"));
+    desk.wire.replaced.store(true, Ordering::SeqCst);
+    desk.connect().await;
+    desk.phase(Phase::Replaced).await;
+    let waiting = desk.send("add", json!({"a": 1, "b": 1}));
+    // It does not try by itself.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(desk.wire.provisioned.load(Ordering::SeqCst), 1);
+    desk.call("remote_bridge_use_current", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(waiting.await.unwrap(), Ok(json!(2)));
+
+    // The other app updates its version: wait for that instead of asking again.
+    let server = desk.wire.server.lock().unwrap().take();
+    *desk.wire.hangs_up.lock().unwrap() = true;
+    desk.wire.cut();
+    until(
+        || desk.wire.provisioned.load(Ordering::SeqCst) >= 2,
+        "looked at the server",
+    )
+    .await;
+    desk.phase(Phase::Reconnecting).await;
+    *desk.wire.hangs_up.lock().unwrap() = false;
+    *desk.wire.server.lock().unwrap() = server;
+    desk.phase(Phase::Connected).await;
+}
+
+#[tokio::test]
+async fn a_version_from_another_app_is_replaced_once_per_request() {
+    let (other, own) = (host("b2"), host("b1"));
+    let desk = desk(Some(&other), Some("b1"));
+    desk.wire.replaced.store(true, Ordering::SeqCst);
+    desk.connect().await;
+    desk.phase(Phase::Replaced).await;
+    *desk.wire.upgrade.lock().unwrap() = Some(own.server.clone());
+    desk.call("remote_bridge_replace", json!({})).await.unwrap();
+    desk.phase(Phase::Connected).await;
+    assert_eq!(desk.wire.provisioned.load(Ordering::SeqCst), 2);
+
+    // The other app does the same.
+    *desk.wire.server.lock().unwrap() = Some(other.server.clone());
+    desk.wire.cut();
+    desk.phase(Phase::Replaced).await;
 }
 
 #[tokio::test]

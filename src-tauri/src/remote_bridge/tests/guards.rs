@@ -142,6 +142,48 @@ fn every_backend_event_is_forwarded_or_known_to_be_local() {
     );
 }
 
+/// On the server nobody sees a dialog, and waiting for an answer would keep the service from ever
+/// starting or being restarted.
+#[test]
+fn dialogs_during_startup_do_not_wait_for_an_answer_on_the_server() {
+    let lib = include_str!("../../lib.rs");
+    let unguarded: Vec<_> = lib
+        .split("\nfn ")
+        .skip(1)
+        .filter(|function| function.contains(".blocking_show()"))
+        .filter(|function| !function.contains("remote_bridge::exit_if_serving("))
+        .map(|function| function.split('(').next().unwrap())
+        .collect();
+    assert!(
+        lib.contains(".blocking_show()"),
+        "upstream shows its dialogs in another way"
+    );
+    assert!(
+        unguarded.is_empty(),
+        "Start these with `remote_bridge::exit_if_serving(error);`: {unguarded:?}"
+    );
+}
+
+/// `bootstrap.sh` has to find the database without the app's help.
+#[test]
+fn the_installer_looks_for_the_data_folder_where_the_app_stores_it() {
+    let script = include_str!("../bootstrap.sh");
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tauri.conf.json")).unwrap();
+    let identifier = config["identifier"].as_str().unwrap();
+    for name in [
+        format!("/{identifier}/app_paths.json"),
+        format!("{identifier}.SingleInstance"),
+    ] {
+        assert!(script.contains(&name), "{name}");
+    }
+    let store = include_str!("../../app_store.rs");
+    for name in ["app_paths.json", "app_config_dir_override"] {
+        assert!(store.contains(&format!("\"{name}\"")), "{name}");
+        assert!(script.contains(name), "{name}");
+    }
+}
+
 /// The server compiles only the files listed in `scripts/remote-bridge/payload-paths.txt`.
 #[test]
 fn files_compiled_in_from_outside_the_crate_are_in_the_server_bundle() {

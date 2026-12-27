@@ -36,6 +36,10 @@ fn fake(script: &str) -> FakeSsh {
 
 impl FakeSsh {
     async fn provision(&self) -> (Result<(), Failure>, Vec<String>) {
+        self.provision_with(false).await
+    }
+
+    async fn provision_with(&self, replace: bool) -> (Result<(), Failure>, Vec<String>) {
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = seen.clone();
         let report = Arc::new(move |progress: Progress| {
@@ -50,10 +54,12 @@ impl FakeSsh {
                 Progress::NeedsPackages { command } => format!("needs {command}"),
             });
         });
-        let result =
-            tokio::time::timeout(Duration::from_secs(10), self.ssh.provision("home", report))
-                .await
-                .expect("provisioning hangs");
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.ssh.provision("home", replace, report),
+        )
+        .await
+        .expect("provisioning hangs");
         let seen = seen.lock().unwrap().clone();
         (result, seen)
     }
@@ -150,6 +156,22 @@ async fn a_failed_build_reports_why_and_offers_the_running_server() {
         ("Building failed.", true)
     );
     assert_eq!(log.as_deref(), Some("error[E0425]\nhere"));
+}
+
+#[tokio::test]
+async fn a_version_from_another_app_is_only_replaced_on_request() {
+    let fake = fake(
+        "*probe*' replace') echo 'CCS source'; echo 'CCS ok' ;;
+         *probe*) echo 'CCS replaced' ;;
+         *start*) echo 'CCS ok' ;;
+         *follow*) echo 'CCS done' ;;",
+    );
+    let refused = fake.provision().await.0;
+    assert!(matches!(refused, Err(Failure::Replaced)), "{refused:?}");
+    assert_eq!(fake.steps(), ["probe"]);
+    let replaced = fake.provision_with(true).await.0;
+    assert!(replaced.is_ok(), "{replaced:?}");
+    assert_eq!(fake.steps(), ["probe", "probe", "start", "follow"]);
 }
 
 #[tokio::test]

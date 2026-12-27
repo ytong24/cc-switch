@@ -67,10 +67,11 @@ impl Connector for Ssh {
     fn provision(
         &self,
         host: &str,
+        replace: bool,
         report: Arc<dyn Fn(Progress) + Send + Sync>,
     ) -> BoxFuture<'static, Result<(), Failure>> {
         let (ssh, host) = (self.clone(), host.to_string());
-        async move { ssh.install(&host, &*report).await }.boxed()
+        async move { ssh.install(&host, replace, &*report).await }.boxed()
     }
 }
 
@@ -79,6 +80,8 @@ impl Connector for Ssh {
 struct Probe {
     ok: bool,
     error: Option<String>,
+    /// Another app has put its version in the place of ours.
+    replaced: bool,
     packages: Option<String>,
     running: bool,
     source: bool,
@@ -110,6 +113,7 @@ impl Ssh {
     async fn install(
         &self,
         host: &str,
+        replace: bool,
         report: &(dyn Fn(Progress) + Send + Sync),
     ) -> Result<(), Failure> {
         let bundle = self
@@ -118,9 +122,12 @@ impl Ssh {
             .ok_or_else(|| stopped("No server files".to_string()))?;
         let build = &bundle.build;
         let probe = loop {
-            let probe = self.probe(host, build).await?;
+            let probe = self.probe(host, build, replace).await?;
             if let Some(error) = probe.error {
                 return Err(stopped(error));
+            }
+            if probe.replaced {
+                return Err(Failure::Replaced);
             }
             let Some(command) = probe.packages else {
                 break probe;
@@ -182,14 +189,15 @@ impl Ssh {
         }
     }
 
-    async fn probe(&self, host: &str, build: &str) -> Result<Probe, Failure> {
+    async fn probe(&self, host: &str, build: &str, replace: bool) -> Result<Probe, Failure> {
         // Replaced in one step: an installation in progress may still be reading the old copy.
         let command = format!(
             "mkdir -p -m 700 {folder} && cat >{script}.new\" && mv -f {script}.new\" {script}\" \
-             && sh {script}\" probe {build} {schema}",
+             && sh {script}\" probe {build} {schema}{replace}",
             folder = on_server!("\""),
             script = on_server!("bootstrap.sh"),
             schema = crate::database::SCHEMA_VERSION,
+            replace = if replace { " replace" } else { "" },
         );
         let mut probe = Probe::default();
         self.run(
@@ -199,6 +207,7 @@ impl Ssh {
             &mut |key, rest| match key {
                 "ok" => probe.ok = true,
                 "error" => probe.error = Some(rest.to_string()),
+                "replaced" => probe.replaced = true,
                 "packages" => probe.packages = Some(rest.to_string()),
                 "running" => probe.running = true,
                 "source" => probe.source = true,

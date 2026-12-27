@@ -137,6 +137,20 @@ describe("RemoteBridge", () => {
     expect(invoke).toHaveBeenCalledWith("remote_bridge_install_packages");
   });
 
+  it("lets the user decide when another app has installed its version", async () => {
+    await show({ phase: "replaced", host: "home" });
+    expect(await screen.findByRole("dialog")).toHaveTextContent(
+      /different version .* home/i,
+    );
+    expect(screen.queryByRole("button", { name: /try again/i })).toBeNull();
+    await press(/use the server's version/i);
+    expect(invoke).toHaveBeenLastCalledWith("remote_bridge_use_current");
+    await press(/replace it/i);
+    expect(invoke).toHaveBeenLastCalledWith("remote_bridge_replace");
+    await press(/instead/i);
+    expect(invoke).toHaveBeenLastCalledWith("remote_bridge_disconnect");
+  });
+
   it("shows the reason and the build log after a failure", async () => {
     await show({
       phase: "failed",

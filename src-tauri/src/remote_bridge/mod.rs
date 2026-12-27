@@ -4,7 +4,7 @@
 //! forward calls over SSH; the daemon on the server replays them through Tauri's own dispatcher.
 //! Upstream commands therefore need no changes. See `docs/remote-bridge.md`.
 //!
-//! Upstream files touch this module in four lines of `lib.rs` and one of `src/main.tsx`.
+//! Upstream files touch this module in six lines of `lib.rs` and one of `src/main.tsx`.
 
 #![cfg_attr(not(unix), allow(dead_code))]
 
@@ -32,6 +32,17 @@ pub fn context(mut context: Context<Wry>) -> Context<Wry> {
     }
     let _ = &mut context;
     context
+}
+
+/// Upstream asks the user what to do when it cannot open its data. On the server nobody sees the
+/// question. Exiting instead lets systemd try again, and the installer go back to the previous
+/// version.
+pub fn exit_if_serving(error: &str) {
+    #[cfg(unix)]
+    if daemon::serving() {
+        daemon::fail(&format!("cc-switch could not open its data: {error}"));
+    }
+    let _ = error;
 }
 
 pub trait BuilderExt {
